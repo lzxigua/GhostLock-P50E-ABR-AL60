@@ -1,0 +1,10 @@
+# ---- build outputs ----
+build/
+exploit/build/
+
+# ---- binaries from external builds (shipped as release assets, see release/make-release.sh) ----
+release/prebuilt/
+*.tar.gz
+*.sha256
+
+.DS_Store

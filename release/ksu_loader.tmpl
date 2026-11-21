@@ -1,0 +1,78 @@
+#!/system/bin/sh
+# ksu_loader.tmpl - rendered by release/setup.sh, pushed as <rundir>/ksu_loader.sh
+# and run once the KernelSU module reports Live. Everything after the chain
+# lives here: su proof, boot_id proof, HISEC freeze, ksud stages, manager
+# crowning, relaunch, HISEC resume.
+#
+# Placeholders: @RUNDIR@ @KO@ @KS@ @MK@ @PKG@ @FREEZE_HISECD@ @STAGES@
+
+RD=@RUNDIR@
+KO=@KO@
+KS=@KS@
+MK=@MK@
+PKG=@PKG@
+DONE=$RD/loader.done
+RC=0
+
+echo "=== loader start rd=$RD"
+grep -i kernelsu /proc/modules
+
+echo "--- su check ---"
+su -c id || RC=1
+
+echo "--- boot_id ---"
+SLOT=$(cut -d' ' -f1 "$RD/gl.slot" 2>/dev/null)
+NOW=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+echo "now  $NOW"
+echo "slot $SLOT"
+if [ -n "$SLOT" ] && [ "$NOW" != "$SLOT" ]; then
+  echo "WARN: boot_id mismatch (module did not restore the buffer)"
+  RC=1
+fi
+
+if [ "@FREEZE_HISECD@" = "1" ]; then
+  echo "--- freeze HISEC ---"
+  for p in hisecd hisysd hwsecurityservice; do
+    q=$(pidof $p)
+    [ -n "$q" ] && su -c "kill -STOP $q" && echo "STOP $p $q"
+  done
+fi
+
+if [ "@STAGES@" = "1" ]; then
+  echo "--- ksud stages ---"
+  for s in post-fs-data services boot-completed install; do
+    su -c "$KS $s" >/dev/null 2>&1
+    echo "ksud $s rc=$?"
+  done
+  su -c ls -la /data/adb/ksu
+fi
+
+echo "--- crown manager ---"
+APPID=$(su -c "dumpsys package $PKG" 2>/dev/null | grep -m1 'userId=' | tr -dc '0-9')
+echo "appid=$APPID"
+if [ -n "$APPID" ]; then
+  su -c "$MK $APPID"
+else
+  RC=1
+fi
+
+echo "--- relaunch manager ---"
+su -c "am force-stop $PKG" >/dev/null 2>&1
+sleep 2
+ACT=$(su -c "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $PKG" 2>/dev/null | tail -1)
+echo "act=$ACT"
+[ -n "$ACT" ] && su -c "am start -n $ACT" >/dev/null 2>&1
+sleep 8
+su -c "dumpsys activity activities" 2>/dev/null | grep -m1 mResumedActivity
+su -c dmesg 2>/dev/null | grep 'install fd for manager' | tail -2
+
+if [ "@FREEZE_HISECD@" = "1" ]; then
+  echo "--- resume HISEC ---"
+  for p in hisecd hisysd hwsecurityservice; do
+    q=$(pidof $p)
+    [ -n "$q" ] && su -c "kill -CONT $q" && echo "CONT $p $q"
+  done
+fi
+
+echo "=== loader done up=$(cut -d. -f1 /proc/uptime) fw=$(pidof system_server) rc=$RC"
+echo "$RC" > "$DONE"
