@@ -1,0 +1,298 @@
+name: build
+
+# Builds the GhostLock exploit for every target under exploit/src/.
+#
+# The real toolchain of record is zig (aarch64-linux-musl), matching what the
+# shipped release binaries were built with — `strings` on them shows
+# "clang version 19.1.7 (https://github.com/ziglang/zig-bootstrap)".
+# A gcc job builds the same sources against glibc as a second opinion, because
+# a gcc-static build is the fastest way to tell "source is broken" apart from
+# "zig invocation is broken".
+#
+# kernelsu.ko is NOT built here: it needs the vendor 5.4.86-qgki kernel tree,
+# ksu/config_hm42.txt and four source patches (see ksu/README.md), none of
+# which belong in CI. The .ko is a release asset.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'exploit/**'
+      - '.github/workflows/build.yml'
+  pull_request:
+    paths:
+      - 'exploit/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Space-separated target names under exploit/src/ (blank = all)'
+        required: false
+        default: ''
+      zig_version:
+        description: 'zig version to build with'
+        required: false
+        default: '0.14.1'
+
+env:
+  ZIG_VERSION: ${{ inputs.zig_version || '0.14.1' }}
+  # sha256 of zig-x86_64-linux-<ver>.tar.xz, from https://ziglang.org/download/index.json
+  ZIG_SHA256_0_14_1: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
+
+jobs:
+  # ---------------------------------------------------------------- discover
+  # One source of truth for the target matrix. A target is any directory under
+  # exploit/src/ that carries a target.h. Note that build.py's docstring talks
+  # about exploit/src/targets/<PROJECT>/ — that path does not exist; the real
+  # layout is exploit/src/<PROJECT>/. This job scans the real one.
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+      empty: ${{ steps.scan.outputs.empty }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: scan
+        run: |
+          set -euo pipefail
+          req='${{ inputs.targets }}'
+          all=$(find exploit/src -mindepth 1 -maxdepth 1 -type d -exec test -f '{}/target.h' ';' -print \
+                | sed 's|^exploit/src/||' | sort)
+          if [ -n "$req" ]; then
+            keep=""
+            for t in $req; do
+              if echo "$all" | grep -qx "$t"; then
+                keep="$keep $t"
+              else
+                echo "::error::unknown target '$t' (have: $(echo $all | tr '\n' ' '))"
+                exit 1
+              fi
+            done
+            all=$(echo $keep | tr ' ' '\n')
+          fi
+          if [ -z "$all" ]; then
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+            echo 'matrix={"target":[]}' >> "$GITHUB_OUTPUT"
+            echo "::warning::no targets found under exploit/src/*/target.h"
+          else
+            echo "empty=false" >> "$GITHUB_OUTPUT"
+            # python3 rather than jq: jq is not guaranteed on every runner image.
+            json=$(printf '%s\n' "$all" | python3 -c \
+              'import json,sys; print(json.dumps({"target":[l.strip() for l in sys.stdin if l.strip()]}))')
+            echo "matrix=$json" >> "$GITHUB_OUTPUT"
+            echo "targets:"; printf '%s\n' "$all"
+          fi
+
+  # ---------------------------------------------------------------- zig build
+  zig:
+    needs: discover
+    if: needs.discover.outputs.empty == 'false'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          case "$ZIG_VERSION" in
+            0.14.1) want="$ZIG_SHA256_0_14_1" ;;
+            *) echo "::error::no pinned sha256 for zig $ZIG_VERSION; add one to env"; exit 1 ;;
+          esac
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          curl -fsSL -o zig.tar.xz "$url"
+          echo "$want  zig.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
+          "$RUNNER_TEMP/zig/zig" version
+
+      # The pre-existing build.py copies <target>/target.h over the tracked
+      # exploit/src/target.h and hardcodes a Windows zig.exe path. Rather than
+      # mutate a tracked file (which would leave the tree dirty and make the
+      # next build silently wrong), point the compiler straight at the target
+      # header — offset.h only needs TARGET_CONFIG_H to resolve.
+      - name: Build ${{ matrix.target }} (musl)
+        run: |
+          set -euo pipefail
+          T='${{ matrix.target }}'
+          out="out/$T"
+          mkdir -p "$out"
+          "$RUNNER_TEMP/zig/zig" cc \
+            -target aarch64-linux-musl -static -O2 -pthread \
+            -Iexploit/src \
+            -DTARGET_CONFIG_H="\"$T/target.h\"" \
+            exploit/src/main.c exploit/src/util.c exploit/src/slide.c \
+            exploit/src/su.c exploit/src/perf.c exploit/src/ksu.c \
+            exploit/src/main_exe.c \
+            -o "$out/exploit"
+          file "$out/exploit"
+          sha256sum "$out/exploit" | tee "$out/exploit.sha256"
+
+      - name: Assert static aarch64
+        run: |
+          set -euo pipefail
+          f="out/${{ matrix.target }}/exploit"
+          file "$f" | grep -q 'ELF 64-bit LSB.*ARM aarch64'
+          if ! file "$f" | grep -q 'statically linked'; then
+            echo "::error::$f is not statically linked"
+            exit 1
+          fi
+
+      # A binary that cannot even print usage is not shippable. --help only
+      # parses argv, so this is safe to run on the runner.
+      - name: Smoke test (--help)
+        run: |
+          set -euo pipefail
+          chmod +x "out/${{ matrix.target }}/exploit"
+          # qemu-user lets us actually execute the cross build on x86 runners.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static
+          qemu-aarch64-static "out/${{ matrix.target }}/exploit" --help \
+            | head -30
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exploit-${{ matrix.target }}-musl
+          path: out/${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 30
+
+  # ---------------------------------------------------------------- gcc build
+  # Second opinion in glibc. Not shipped (the release uses musl), but it
+  # catches compiler-specific breakage and is much faster to iterate on.
+  gcc:
+    needs: discover
+    if: needs.discover.outputs.empty == 'false'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross gcc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user-static
+
+      - name: Build ${{ matrix.target }} (glibc)
+        run: |
+          set -euo pipefail
+          T='${{ matrix.target }}'
+          mkdir -p "out/$T"
+          aarch64-linux-gnu-gcc -static -O2 -pthread \
+            -Iexploit/src \
+            -DTARGET_CONFIG_H="\"$T/target.h\"" \
+            exploit/src/main.c exploit/src/util.c exploit/src/slide.c \
+            exploit/src/su.c exploit/src/perf.c exploit/src/ksu.c \
+            exploit/src/main_exe.c \
+            -o "out/$T/exploit"
+          file "out/$T/exploit"
+
+      - name: Smoke test (--help)
+        run: |
+          set -euo pipefail
+          qemu-aarch64-static "out/${{ matrix.target }}/exploit" --help | head -5
+
+  # ------------------------------------------------------------ hm3 snapshot
+  # exploit/hm3/ is a pinned snapshot of the HarmonyOS 3 chain. Its main.c has
+  # no entry point and no su.c — those still live in exploit/src — so it needs
+  # extra sources and an extra include path. Built separately rather than
+  # pretending it fits the generic matrix.
+  hm3:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross gcc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu qemu-user-static
+      - name: Build hm3 snapshot
+        run: |
+          set -euo pipefail
+          mkdir -p out/hm3
+          aarch64-linux-gnu-gcc -static -O2 -pthread \
+            -Iexploit/hm3 -Iexploit/src \
+            -DTARGET_CONFIG_H='"target.h"' \
+            exploit/hm3/main.c exploit/hm3/util.c exploit/hm3/slide.c \
+            exploit/hm3/ksu.c exploit/hm3/perf.c \
+            exploit/src/su.c exploit/src/main_exe.c \
+            -o out/hm3/exploit
+          file out/hm3/exploit
+          sha256sum out/hm3/exploit | tee out/hm3/exploit.sha256
+      - name: Smoke test (--help)
+        run: qemu-aarch64-static out/hm3/exploit --help | head -5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exploit-hm3
+          path: out/hm3/
+          if-no-files-found: error
+          retention-days: 30
+
+  # -------------------------------------------------------------- release kit
+  # Assembles the same layout make-release.sh produces, minus the .ko/ksud
+  # binaries that only exist as release assets. Useful because setup.sh's
+  # manifest gate reads a real manifest file — having the bundle in an artifact
+  # means you can add a target line and re-upload without touching the phone.
+  bundle:
+    needs: [zig, hm3]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble bundle
+        run: |
+          set -euo pipefail
+          B=out/ghostlock
+          mkdir -p "$B/exploits"
+          # setup.sh:145 does  EXP="$HERE/exploits/$VER/exploit"  where VER is the
+          # FIRMWARE version from manifest column 2 ("4.2.0.211"), not the target
+          # directory name ("jad-JAD-AL00_4.2.0.211"). Ask the manifest which
+          # firmware a kernel maps to, and the target header which kernel it is
+          # for — that keeps the two in sync instead of guessing from dirnames.
+          for d in artifacts/exploit-*-musl; do
+            t=${d#artifacts/exploit-}; t=${t%-musl}
+            kver=$(sed -n 's|^/\* KERNEL: \([^ ]*\) \*/$|\1|p' "exploit/src/$t/target.h" | head -1)
+            if [ -z "$kver" ]; then
+              echo "::error::exploit/src/$t/target.h has no '/* KERNEL: <uname -r> */' first line"
+              exit 1
+            fi
+            ver=$(awk -F'|' -v k="$kver" '$1==k{print $2}' release/manifest)
+            if [ -z "$ver" ]; then
+              echo "::error::target $t (kernel $kver) has no line in release/manifest"
+              exit 1
+            fi
+            mkdir -p "$B/exploits/$ver"
+            cp "$d/exploit" "$B/exploits/$ver/exploit"
+            chmod 755 "$B/exploits/$ver/exploit"
+            echo "$t -> exploits/$ver/exploit"
+          done
+          mkdir -p "$B/exploits/hm3"
+          cp artifacts/exploit-hm3/exploit "$B/exploits/hm3/exploit"
+          chmod 755 "$B/exploits/hm3/exploit"
+          cp release/setup.sh release/run.sh release/manifest \
+             release/ksu_loader.tmpl release/kmsg_dumper.sh "$B/"
+          chmod 755 "$B/setup.sh" "$B/run.sh"
+          # kernelsu.ko / ksud / mkappid are release assets, not build products.
+          printf '%s\n' \
+            'NOTE: kernelsu.ko, ksud and mkappid are NOT included.' \
+            'Copy them from the upstream release archive into this directory.' \
+            > "$B/MISSING-BINARIES.txt"
+          tar -C out -czf out/ghostlock.tar.gz ghostlock
+          ( cd out && sha256sum ghostlock.tar.gz > ghostlock.tar.gz.sha256 )
+          cat out/ghostlock.tar.gz.sha256
+          tar tzf out/ghostlock.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghostlock-bundle
+          path: |
+            out/ghostlock.tar.gz
+            out/ghostlock.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
