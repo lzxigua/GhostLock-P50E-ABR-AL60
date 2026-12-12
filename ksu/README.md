@@ -25,6 +25,42 @@
 make -C <kernel> M=<ksu> ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules
 ```
 
+`ksu/patches/` 里有四个补丁，但**随包发布的 `kernelsu.ko` 只应用了前三个**：
+
+| 补丁 | 是否用于发布的 .ko |
+|---|---|
+| `ksu_fix_selinux.py`（KSUFIX） | ✅ 是（字符串里能看到 KSUFIX 日志） |
+| `ksu_alloc_shim.py` | ✅ 是 |
+| `ksu_no_throne.py` | ✅ 是 |
+| `ksu_keep_seccomp_mgr.py` | ❌ **否**（.ko 里没有 `MARK: keep manager seccomp` 标记） |
+
+后果：管理器进程的 `Seccomp` 显示为 `0`（普通 app 如 systemui 是 `2`）。
+该补丁的本意是让管理器保留 zygote 继承的 seccomp filter。实际影响有限
+（管理器是用户自己的 root 前端），但要复现发布的二进制就得跳过它。
+
+## 管理器 APK（必读）
+
+`.ko` 的 `KSU_VERSION 32730` / `uapi_version 6` 决定了管理器的可接受范围，
+**不是"越新越好"**：
+
+| 管理器 | versionCode | uapi | 结果 |
+|---|---|---|---|
+| 官方 v3.2.5 | 32525 | 2 | 红字满屏，界面不可用 |
+| 官方 v3.3.1 | 32680 | 5 | uapi 警告消失，仍提示"需要更新管理器" |
+| **fork v3.3.1-50** | **32730** | **6** | **零警告，推荐** |
+| 官方 v3.3.2 | 32767 | — | 会翻转成"内核版本过低"，**不要用** |
+
+官方树从未发布过 32730，这个版本来自编 `.ko` 所用的 `backslashxx` fork。
+官方 APK 用不同密钥签名，**无法覆盖安装**到 fork 版之上（会报
+`INSTALL_FAILED_UPDATE_INCOMPATIBLE`，卸载即丢数据）。
+
+该 fork 仓库目前已私有化/404，APK 只能从镜像流通。装之前至少核对
+SHA-256 并扫描 —— 它随后会拿到 root 权限。
+
+**顺序很重要**：先装管理器，再跑 `setup.sh`。否则 `mkappid` 那步拿不到
+appid，链会以 `loader rc=1` 结束（root 本身仍然可用，只是管理器没绑定）。
+详见 [../docs/abr-al60-4.2.0.183.md](../docs/abr-al60-4.2.0.183.md)。
+
 ## 模块参数
 
 loader 会传，缺一不可：

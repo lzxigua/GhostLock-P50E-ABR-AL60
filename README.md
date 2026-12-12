@@ -11,13 +11,19 @@ Ported from [GhostLock-H80GT](https://github.com/yakidango-official/GhostLock-H8
 only what the P50 Pro genuinely needs differs (see
 [Differences from the 80 GT port](#differences-from-the-80-gt-port)).
 
-| HarmonyOS | Kernel | Status |
-|---|---|---|
-| 3.0.0.205 | 5.4.86-qgki-g46da5ebe7e3c-dirty | ✅ verified on a real device |
-| 4.0.0.132 | 5.4.86-qgki-g0b6800e4a3c5-dirty | ✅ verified on a real device |
-| 4.2.0.211 | 5.4.86-qgki-g89b2dfc9cd7e-dirty | ✅ verified on a real device |
+| HarmonyOS | Kernel | Device | Status |
+|---|---|---|---|
+| 3.0.0.205 | 5.4.86-qgki-g46da5ebe7e3c-dirty | P50 Pro | ✅ verified on a real device |
+| 4.0.0.132 | 5.4.86-qgki-g0b6800e4a3c5-dirty | P50 Pro | ✅ verified on a real device |
+| 4.2.0.211 | 5.4.86-qgki-g89b2dfc9cd7e-dirty | P50 Pro | ✅ verified on a real device |
+| 4.2.0.183 | 5.4.86-qgki-gc527d92b6c87-dirty | **P50E** (ABR-AL60) | ✅ verified on a real device |
 
 Any other kernel string is refused by the manifest (exact match required).
+
+Porting notes for the P50E — including the two anchors that moved, the manager
+APK version that the bundled `kernelsu.ko` actually requires, and why
+`--escalate` fails upstream — are in
+[docs/abr-al60-4.2.0.183.md](docs/abr-al60-4.2.0.183.md).
 
 > ⚠️ **Warning**
 >
