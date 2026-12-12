@@ -51,7 +51,7 @@ jobs:
       matrix: ${{ steps.scan.outputs.matrix }}
       empty: ${{ steps.scan.outputs.empty }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: scan
         run: |
           set -euo pipefail
@@ -92,7 +92,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install zig ${{ env.ZIG_VERSION }}
         run: |
@@ -152,7 +152,7 @@ jobs:
           qemu-aarch64-static "out/${{ matrix.target }}/exploit" --help \
             | head -30
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: exploit-${{ matrix.target }}-musl
           path: out/${{ matrix.target }}/
@@ -170,7 +170,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install cross gcc
         run: |
@@ -204,7 +204,7 @@ jobs:
   hm3:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install cross gcc
         run: |
           sudo apt-get update -qq
@@ -224,7 +224,7 @@ jobs:
           sha256sum out/hm3/exploit | tee out/hm3/exploit.sha256
       - name: Smoke test (--help)
         run: qemu-aarch64-static out/hm3/exploit --help | head -5
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: exploit-hm3
           path: out/hm3/
@@ -240,8 +240,8 @@ jobs:
     needs: [zig, hm3]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -288,7 +288,7 @@ jobs:
           cat out/ghostlock.tar.gz.sha256
           tar tzf out/ghostlock.tar.gz
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ghostlock-bundle
           path: |
