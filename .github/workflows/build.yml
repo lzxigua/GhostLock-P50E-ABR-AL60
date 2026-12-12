@@ -108,21 +108,27 @@ jobs:
           tar -xJf zig.tar.xz -C "$RUNNER_TEMP/zig" --strip-components=1
           "$RUNNER_TEMP/zig/zig" version
 
-      # The pre-existing build.py copies <target>/target.h over the tracked
-      # exploit/src/target.h and hardcodes a Windows zig.exe path. Rather than
-      # mutate a tracked file (which would leave the tree dirty and make the
-      # next build silently wrong), point the compiler straight at the target
-      # header — offset.h only needs TARGET_CONFIG_H to resolve.
+      # Both per-target headers are passed with -D instead of copying them over
+      # the tracked exploit/src/{target.h,ktab.h}: a copy would leave the tree
+      # dirty and make the next build silently use the wrong table. offset.h
+      # resolves TARGET_CONFIG_H, ksu.c resolves KTAB_CONFIG_H.
       - name: Build ${{ matrix.target }} (musl)
         run: |
           set -euo pipefail
           T='${{ matrix.target }}'
           out="out/$T"
           mkdir -p "$out"
+          # ktab.h is per-kernel; a target without one would silently fall back
+          # to src/ktab.h (4.2.0.211's table) and build an unloadable module.
+          test -f "exploit/src/$T/ktab.h" || {
+            echo "::error::exploit/src/$T has no ktab.h (symbol table is per-kernel)"
+            exit 1
+          }
           "$RUNNER_TEMP/zig/zig" cc \
             -target aarch64-linux-musl -static -O2 -pthread \
             -Iexploit/src \
             -DTARGET_CONFIG_H="\"$T/target.h\"" \
+            -DKTAB_CONFIG_H="\"$T/ktab.h\"" \
             exploit/src/main.c exploit/src/util.c exploit/src/slide.c \
             exploit/src/su.c exploit/src/perf.c exploit/src/ksu.c \
             exploit/src/main_exe.c \
@@ -185,6 +191,7 @@ jobs:
           aarch64-linux-gnu-gcc -static -O2 -pthread \
             -Iexploit/src \
             -DTARGET_CONFIG_H="\"$T/target.h\"" \
+            -DKTAB_CONFIG_H="\"$T/ktab.h\"" \
             exploit/src/main.c exploit/src/util.c exploit/src/slide.c \
             exploit/src/su.c exploit/src/perf.c exploit/src/ksu.c \
             exploit/src/main_exe.c \
